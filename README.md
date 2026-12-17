@@ -21,6 +21,18 @@ Security Analyst → Feedback → Model Retraining
 | Security Analyst | `index.html` — the live multi-model risk console |
 | Feedback / Retraining | Not automated here — see "Closing the loop" below |
 
+## Research quality and evaluation integrity
+
+The training pipeline now separates candidate selection from final testing:
+
+- A stratified 80/20 validation split is created inside the canonical training partition.
+- The supervised candidate is selected by validation PR-AUC.
+- The canonical NSL-KDD test partition is held back for final model comparison and is not used to choose the winning candidate.
+- The final model suite is fitted on the full training partition after candidate selection.
+- Reports include specificity, balanced accuracy, MCC and average precision alongside precision, recall, F1, FPR, FNR and PR-AUC.
+
+Read [RESEARCH_PROTOCOL.md](RESEARCH_PROTOCOL.md), [DATA_CARD.md](DATA_CARD.md), [MODEL_CARD.md](MODEL_CARD.md) and [SECURITY.md](SECURITY.md) before interpreting results or deploying the demo. The documents deliberately state what the project does not establish: NSL-KDD benchmark performance is not evidence of production detection performance, and anomaly risk scores are not calibrated probabilities.
+
 ## Files
 
 - `train_pipeline.py` — loads NSL-KDD, preprocesses it, handles class imbalance,
