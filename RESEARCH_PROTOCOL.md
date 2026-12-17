@@ -10,7 +10,7 @@ This is a benchmark study, not evidence that the system detects every real-world
 
 - Dataset: NSL-KDD, using the canonical KDDTrain+ and KDDTest+ files.
 - The canonical training partition is split into a stratified 80/20 fit/validation split with seed 42.
-- Preprocessing and scaling for candidate selection are fitted on the fit partition only.
+- The candidate-selection scaler and SMOTE resampling are fitted on the fit partition only. Current categorical imputation/encoding and correlation-based feature filtering are still prepared from the complete canonical training partition before the internal split. This is training-partition-only information (the official test set remains untouched), but it means the validation split is not yet a fully isolated preprocessing holdout. The next methodological refactor is to move every learned transform into a train-fitted pipeline.
 - The validation partition selects the supervised candidate using PR-AUC.
 - The canonical test partition is reserved for final comparison/reporting and is not used to choose the winning supervised model.
 - The final model suite is refitted on the complete canonical training partition and evaluated against the canonical test partition.
