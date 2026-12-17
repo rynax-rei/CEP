@@ -223,6 +223,27 @@ def main():
     print("Loading NSL-KDD...")
     train_raw, test_raw = load_data()
     plot_class_distribution(train_raw)
+
+    # Create the validation holdout before fitting any learned preprocessing.
+    # This keeps imputation, category vocabularies, log-transform parameters,
+    # correlation filtering and scaling isolated from validation records.
+    selection_train_raw, selection_val_raw = train_test_split(
+        train_raw,
+        test_size=0.20,
+        random_state=42,
+        stratify=(train_raw["label"] != "normal").astype(int),
+    )
+    selection_train_df, selection_val_df, selection_meta = preprocess(
+        selection_train_raw, selection_val_raw
+    )
+    selection_features = selection_meta["feature_cols"]
+    X_selection_fit = selection_train_df[selection_features]
+    y_selection_fit = selection_train_df["binary_label"]
+    X_selection_val = selection_val_df[selection_features]
+    y_selection_val = selection_val_df["binary_label"]
+
+    # Final evaluation preprocessing is fitted on the full canonical training
+    # partition and applied unchanged to the untouched canonical test partition.
     train_df, test_df, meta = preprocess(train_raw, test_raw)
 
     feature_cols = meta["feature_cols"]
@@ -324,17 +345,14 @@ def main():
     # Select the deployment candidate on an internal validation split.
     # The official NSL-KDD test set is reserved for final reporting and is
     # never used to choose the winner.
-    X_fit_raw, X_val_raw, y_fit, y_val = train_test_split(
-        X_train, y_train, test_size=0.20, random_state=42, stratify=y_train
-    )
     selection_scaler = RobustScaler()
-    X_fit_scaled = selection_scaler.fit_transform(X_fit_raw).astype(np.float32)
-    X_val_scaled = selection_scaler.transform(X_val_raw).astype(np.float32)
-    fit_counts = np.bincount(y_fit.to_numpy())
+    X_fit_scaled = selection_scaler.fit_transform(X_selection_fit).astype(np.float32)
+    X_val_scaled = selection_scaler.transform(X_selection_val).astype(np.float32)
+    fit_counts = np.bincount(y_selection_fit.to_numpy())
     fit_ratio = float(fit_counts[0] / max(fit_counts[1], 1))
-    fit_weights = np.where(y_fit.to_numpy() == 1, fit_ratio, 1.0)
+    fit_weights = np.where(y_selection_fit.to_numpy() == 1, fit_ratio, 1.0)
     X_fit_smote, y_fit_smote = SMOTE(random_state=42, k_neighbors=3).fit_resample(
-        X_fit_scaled, y_fit
+        X_fit_scaled, y_selection_fit
     )
     validation_results = {}
 
@@ -344,14 +362,14 @@ def main():
             candidate.fit(X_fit_smote, y_fit_smote)
         elif strategy == "sample_weight":
             fit_score_supervised(
-                name, candidate, X_fit_scaled, y_fit, X_val_scaled, y_val,
+                name, candidate, X_fit_scaled, y_selection_fit, X_val_scaled, y_selection_val,
                 sample_weight=fit_weights,
             )
         else:
-            candidate.fit(X_fit_scaled, y_fit)
+            candidate.fit(X_fit_scaled, y_selection_fit)
         val_score = candidate.predict_proba(X_val_scaled)[:, 1]
         val_pred = (val_score >= 0.5).astype(int)
-        validation_results[name] = metrics(y_val, val_pred, val_score)
+        validation_results[name] = metrics(y_selection_val, val_pred, val_score)
 
     best_name = max(
         validation_results,
