@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 
 import joblib
+from sklearn.base import clone
+from sklearn.model_selection import train_test_split
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -34,7 +36,8 @@ from sklearn.ensemble import (
 )
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
-    auc, confusion_matrix, f1_score, precision_recall_curve, precision_score,
+    auc, average_precision_score, balanced_accuracy_score, confusion_matrix,
+    f1_score, matthews_corrcoef, precision_recall_curve, precision_score,
     recall_score,
 )
 from sklearn.naive_bayes import GaussianNB
@@ -148,18 +151,40 @@ def preprocess(train_df, test_df):
 
 
 def metrics(y_true, y_pred, y_score):
-    cm = confusion_matrix(y_true, y_pred)
+    """Return thresholded and ranking metrics for binary IDS evaluation.
+
+    The positive class is attack (1). Both classes are required so rates and
+    ranking metrics have a meaningful interpretation.
+    """
+    y_true = np.asarray(y_true, dtype=int)
+    y_pred = np.asarray(y_pred, dtype=int)
+    y_score = np.asarray(y_score, dtype=float)
+    if set(np.unique(y_true)) != {0, 1}:
+        raise ValueError("IDS evaluation requires both normal (0) and attack (1) labels")
+    if not np.isfinite(y_score).all():
+        raise ValueError("Prediction scores must all be finite")
+
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
     tn, fp, fn, tp = cm.ravel()
     precision = precision_score(y_true, y_pred, zero_division=0)
     recall = recall_score(y_true, y_pred, zero_division=0)
     f1 = f1_score(y_true, y_pred, zero_division=0)
+    specificity = tn / max(tn + fp, 1)
     fpr = fp / max(fp + tn, 1)
     fnr = fn / max(fn + tp, 1)
     p, r, _ = precision_recall_curve(y_true, y_score)
     return {
-        "cm": cm.tolist(), "precision": float(precision), "recall": float(recall),
-        "f1": float(f1), "fpr": float(fpr), "fnr": float(fnr),
+        "cm": cm.tolist(),
+        "precision": float(precision),
+        "recall": float(recall),
+        "specificity": float(specificity),
+        "f1": float(f1),
+        "fpr": float(fpr),
+        "fnr": float(fnr),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "mcc": float(matthews_corrcoef(y_true, y_pred)),
         "pr_auc": float(auc(r, p)),
+        "average_precision": float(average_precision_score(y_true, y_score)),
     }
 
 
@@ -296,6 +321,53 @@ def main():
     except Exception as e:
         print("Skipping CatBoost:", e)
 
+    # Select the deployment candidate on an internal validation split.
+    # The official NSL-KDD test set is reserved for final reporting and is
+    # never used to choose the winner.
+    X_fit_raw, X_val_raw, y_fit, y_val = train_test_split(
+        X_train, y_train, test_size=0.20, random_state=42, stratify=y_train
+    )
+    selection_scaler = RobustScaler()
+    X_fit_scaled = selection_scaler.fit_transform(X_fit_raw).astype(np.float32)
+    X_val_scaled = selection_scaler.transform(X_val_raw).astype(np.float32)
+    fit_counts = np.bincount(y_fit.to_numpy())
+    fit_ratio = float(fit_counts[0] / max(fit_counts[1], 1))
+    fit_weights = np.where(y_fit.to_numpy() == 1, fit_ratio, 1.0)
+    X_fit_smote, y_fit_smote = SMOTE(random_state=42, k_neighbors=3).fit_resample(
+        X_fit_scaled, y_fit
+    )
+    validation_results = {}
+
+    for name, (candidate, _group, strategy) in models.items():
+        candidate = clone(candidate)
+        if strategy == "SMOTE":
+            candidate.fit(X_fit_smote, y_fit_smote)
+        elif strategy == "sample_weight":
+            fit_score_supervised(
+                name, candidate, X_fit_scaled, y_fit, X_val_scaled, y_val,
+                sample_weight=fit_weights,
+            )
+        else:
+            candidate.fit(X_fit_scaled, y_fit)
+        val_score = candidate.predict_proba(X_val_scaled)[:, 1]
+        val_pred = (val_score >= 0.5).astype(int)
+        validation_results[name] = metrics(y_val, val_pred, val_score)
+
+    best_name = max(
+        validation_results,
+        key=lambda name: validation_results[name]["pr_auc"],
+    )
+    (ARTIFACT_DIR / "validation_model_selection.json").write_text(
+        json.dumps({
+            "selection_metric": "PR-AUC",
+            "selection_split": "stratified 80/20 split of NSL-KDD training partition",
+            "random_state": 42,
+            "selected_model": best_name,
+            "validation_metrics": validation_results,
+            "test_set_used_for_selection": False,
+        }, indent=2)
+    )
+
     results = {}
     for name, (mdl, group, strategy) in models.items():
         print("Training:", name, " [", strategy, "]")
@@ -346,10 +418,8 @@ def main():
         "group": "anomaly", "strategy": "normal-only",
     }
 
-    # Choose the best supervised model by PR-AUC. Anomaly detectors are
-    # retained for comparison but are not automatically promoted to production.
-    supervised_names = [n for n, r in results.items() if r["group"] != "anomaly"]
-    best_name = max(supervised_names, key=lambda n: results[n]["metrics"]["pr_auc"])
+    # Candidate selection came from the internal validation split above.
+    # Test-set metrics below are final held-out estimates, not a selection signal.
 
     # Save summary
     summary_rows = []
@@ -420,15 +490,19 @@ def main():
         all_meta.append({
             "name": name, "slug": slug_map[name], "group": r["group"],
             "strategy": r["strategy"], "precision": round(m["precision"], 4),
-            "recall": round(m["recall"], 4), "f1": round(m["f1"], 4),
-            "fpr": round(m["fpr"], 4), "fnr": round(m["fnr"], 4),
-            "pr_auc": round(m["pr_auc"], 4),
+            "recall": round(m["recall"], 4), "specificity": round(m["specificity"], 4),
+            "f1": round(m["f1"], 4), "balanced_accuracy": round(m["balanced_accuracy"], 4),
+            "mcc": round(m["mcc"], 4), "fpr": round(m["fpr"], 4),
+            "fnr": round(m["fnr"], 4), "pr_auc": round(m["pr_auc"], 4),
+            "average_precision": round(m["average_precision"], 4),
         })
 
     deploy_meta = {
         "feature_cols": feature_cols, "skewed_cols": meta["skewed_cols"],
         "medians": meta["medians"], "modes": meta["modes"],
         "best_model_name": best_name, "default_threshold": 0.5,
+        "selection_metric": "validation_pr_auc",
+        "test_set_used_for_model_selection": False,
         "all_models": all_meta,
         "dataset": "NSL-KDD",
         "supported_imbalance_strategies": [
