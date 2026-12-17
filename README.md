@@ -26,7 +26,7 @@ Security Analyst → Feedback → Model Retraining
 The training pipeline now separates candidate selection from final testing:
 
 - A stratified 80/20 validation split is created inside the canonical training partition.
-- The supervised candidate is selected by validation PR-AUC.
+- The supervised candidate is selected by validation PR-AUC. The scaler and SMOTE are fit on the fit fold; current imputation/encoding and correlation-based feature filtering are still computed from the full training partition before the split, so complete train/serve preprocessing isolation remains a next-step refactor.
 - The canonical NSL-KDD test partition is held back for final model comparison and is not used to choose the winning candidate.
 - The final model suite is fitted on the full training partition after candidate selection.
 - Reports include specificity, balanced accuracy, MCC and average precision alongside precision, recall, F1, FPR, FNR and PR-AUC.
