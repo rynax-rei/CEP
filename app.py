@@ -178,7 +178,13 @@ def predict_all(record: ConnectionRecord, threshold: Optional[ThresholdValue] = 
             "risk_score": round(score, 4),
             "alert": score >= t,
             "group": m.get("group", "baseline"),
-            "metrics": {k: m[k] for k in ("precision", "recall", "f1", "pr_auc") if k in m},
+            "metrics": {
+                k: m[k] for k in (
+                    "precision", "recall", "specificity", "f1",
+                    "balanced_accuracy", "mcc", "fpr", "fnr",
+                    "pr_auc", "average_precision",
+                ) if k in m
+            },
         }
     return {"threshold_used": t, "predictions": predictions}
 
